@@ -1,0 +1,33 @@
+# --- Environments / Secrets ---
+.venv/
+.env
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# --- Jupyter Notebooks ---
+.ipynb_checkpoints/
+
+# --- RAG / LangChain / Vector DBs ---
+# Local vector/relational databases (Chroma, SQLite for agent memory, etc.)
+chroma_db/
+.chroma/
+*.sqlite
+*.sqlite3
+*.db
+
+# Document data and local models (to avoid tracking large files)
+models/
+*.gguf
+*.bin
+# data/     
+# *.pdf     
+
+# --- OS / Editor ---
+.vscode/
+.idea/
+.DS_Store

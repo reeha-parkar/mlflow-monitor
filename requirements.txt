@@ -1,0 +1,10 @@
+# actually needed ones
+mlflow 
+openai 
+langchain 
+langchain-openai 
+langchain-community 
+pypdf 
+faiss-cpu
+python-dotenv
+rank_bm25
