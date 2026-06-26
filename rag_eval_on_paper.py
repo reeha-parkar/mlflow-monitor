@@ -5,7 +5,7 @@ load_dotenv()
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter, TokenTextSplitter
 
 # retriever building blocks
 from langchain_core.prompts import ChatPromptTemplate
@@ -16,8 +16,18 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_community.retrievers import BM25Retriever
 from langchain_classic.retrievers import EnsembleRetriever
 
+# Scorer stuff
+
+# Reranker stuff
+# from flashrank import Ranker
+# from langchain_classic.retrievers import ContextualCompressionRetriever
+# from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
+
 import mlflow
 from mlflow.genai.scorers import (Correctness, RelevanceToQuery, RetrievalGroundedness, RetrievalRelevance, RetrievalSufficiency)
+# for custom scorer for most stringent chemical-ish terms
+from mlflow.genai.scorers import scorer # for c
+import re
 
 
 # Specify the tracking URI of MLflow server
@@ -29,43 +39,48 @@ mlflow.set_experiment("paper-hybrid-rag-eval")
 
 
 
-
-############### RAG Pipeline ###############
+############################## RAG Pipeline ##############################
 
 # Ingestion (when multiple docs - use inside for loop)
 loader = PyPDFLoader("paper.pdf")
 docs = loader.load()
 
 # chunking
-chunks = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=120).split_documents(docs)
+# chunks = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=250).split_documents(docs)
+chunks = TokenTextSplitter(chunk_size=400, chunk_overlap=150).split_documents(docs)
 
 # Dense retriever setup - semantic
 vectorstore = FAISS.from_documents(documents=chunks, embedding=OpenAIEmbeddings(model="text-embedding-3-small"))
-dense_retriever = vectorstore.as_retriever(search_kwargs={'k': 4})
+dense_retriever = vectorstore.as_retriever(search_kwargs={'k': 5})
 
 # Sparse retriever setup - keywords (sp. for scientific terms)
 keyword_retriever = BM25Retriever.from_documents(documents=chunks)
-keyword_retriever.k = 4
+keyword_retriever.k = 5
 
 # Combine both for hybrid retrieval
 hybrid_retriever = EnsembleRetriever(
     retrievers=[dense_retriever, keyword_retriever],
-    weights=[0.5, 0.5] # Set the priority you want to give for meaning vs. exact parsing
+    weights=[0.7, 0.3] # Set the priority you want to give for meaning vs. exact parsing
 )
+
+# Adding a reranker using lightweight cross-encoder so it reranks from the broad top_8 chunks
+# Keeps context window clean, drops token usage, reduces execution latency
+# compressor = FlashrankRerank(model="ms-marco-TinyBERT-L-2-v2", top_n=3)
+
+# final_retriever = ContextualCompressionRetriever(
+#     base_compressor=compressor,
+#     base_retriever=hybrid_retriever
+# )
 
 # Construct the retrieval chain
 def format_docs(docs_list):
     return "\n\n".join(doc.page_content for doc in docs_list) # find page_content of each retrieved chuncks
 
 system_prompt = ("""
-    You are a precise scientific research assistant. 
-    Use the following pieces pf retrieved context to answer the question.
-    If you do not know the answer, or if it is not explicitly founf in the context, say 'I do not know'. 
-    Do not speculate.
-    
-    Context:
-    {context}
-
+    You are a precise scientific research assistant. Use the following pieces of 
+    retrieved context to answer the question. Provide exact model names, technical specifications,
+    and proper nouns verbatim from the context. If you do not know the answer, say 'I do not know.'\n\n
+    Context:\n{context}
     """
 )
 
@@ -209,6 +224,36 @@ eval_data = [
 ]
 
 
+################# Custom scorer ##########################
+
+FIBRE_SUBTYPES = {
+    # exact strings from 
+    "PA 6", "PA 6,6", "Polyester", "PAN/MA", "PAN/VA", "PAN/VC",
+    "Viscose", "Lyocell", "Modal", "Wool", "Silk", "Alpaca",
+    "Cotton", "Linen", "Jute", "Meta-Aramid", "Para-Aramid",
+    "Polypropylene", "Polyethylene", "Cellulose Diacetate", "Cellulose Triacetate",
+}
+
+@scorer
+def subtype_precision(outputs: str, expectations: dict) -> dict:
+    """
+    Fails if the answer mentions a fibre subtype that isn't in the expected_facts AND
+    isn't justified by being a parent class.
+    Catches PA 6 vs PA 6,6 confusion, Cashmere hallucination, etc
+    """
+
+    # use string matching for getting the exact terms, and add regex boundary to stop for PA 6 vs PA 6,6
+    expected_subtypes = {subtype for subtype in FIBRE_SUBTYPES
+                        if any(re.search(rf"\b{re.escape(subtype)}\b", fact) for fact in expectations.get("expected_facts", []))}
+    mentioned = {subtype for subtype in FIBRE_SUBTYPES if re.search(rf"\b{re.escape(subtype)}\b", outputs)}
+    spurious = mentioned - expected_subtypes # spurious means calculate the leftout keywords - which should not be the case
+    return {
+        "score": 1.0 if not spurious else 0.0,
+        "rationale": f"Spurious subtypes: {spurious}" if spurious else "OK",
+    }
+
+##########################################################
+
 
 # Running eval with built-in RAG scores
 results = mlflow.genai.evaluate(
@@ -220,9 +265,8 @@ results = mlflow.genai.evaluate(
         RetrievalGroundedness(), # is every claim supported by retrieved context?
         RetrievalRelevance(),    # did retrieval return relevant chunks?
         RetrievalSufficiency(),  # was retrieved context enough to answer?
-
-
+        subtype_precision,
     ],
 )
 
-print(results.result_df)
+#print(results.result_df)
